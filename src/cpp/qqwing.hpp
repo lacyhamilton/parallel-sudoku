@@ -30,6 +30,12 @@
 		using namespace std;
 
 		class LogItem;
+		struct ParallelShared;
+
+		/** Counters reported by SudokuBoard::solveParallel(). */
+		struct ParallelStats {
+			long tasks;
+		};
 
 		const int GRID_SIZE = 3;
 		const int ROW_COL_SEC_SIZE = GRID_SIZE*GRID_SIZE;
@@ -81,6 +87,21 @@
 				void printPuzzle();
 				void printSolution();
 				bool solve();
+
+				/**
+				 * Branch-parallel solve using OpenMP tasks. Gives the same result
+				 * as solve() for puzzles with a unique solution.
+				 *
+				 * At a guess point, one task per candidate value is created, each
+				 * on a private copy of the board, as long as the search depth is
+				 * below maxDepth (number of guess levels) and at least
+				 * minEmptyCells cells are unsolved. Below that cutoff each task
+				 * finishes its subtree with the ordinary sequential search. The
+				 * first solution found cancels the remaining work. History
+				 * recording is disabled for the duration of the call.
+				 * Without OpenMP this runs sequentially.
+				 */
+				bool solveParallel(int maxDepth, int minEmptyCells, ParallelStats* stats);
 
 				/**
 				 * Count the number of solutions to the puzzle
@@ -219,6 +240,9 @@
 				 * The last round of solving
 				 */
 				int lastSolveRound;
+
+				/** Non-null only during solveParallel(): shared cancellation/result state. */
+				ParallelShared* parallelShared;
 				bool reset();
 				bool singleSolveMove(int round);
 				bool onlyPossibilityForCell(int round);
@@ -226,6 +250,11 @@
 				bool onlyValueInColumn(int round);
 				bool onlyValueInSection(int round);
 				bool solve(int round);
+				bool solveByGuessing(int round);
+				bool solveBranch(int round, int depth);
+				void copyStateFrom(const SudokuBoard& other);
+				void publishSolution();
+				int countEmptyCells();
 				int countSolutions(bool limitToTwo);
 				int countSolutions(int round, bool limitToTwo);
 				bool guess(int round, int guessNumber);

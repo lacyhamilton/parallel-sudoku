@@ -3,7 +3,8 @@
  *
  * Subcommands:
  *   gen  : generate a fixed, reproducible puzzle file using QQWing's own generator
- *   run  : time sequential (A) vs. puzzle-level OpenMP (B) solving of a puzzle file
+ *   run  : time sequential (A), puzzle-level OpenMP (B) and branch-level OpenMP
+ *          tasks (C) solving of a puzzle file
  *
  * Must be built with -DQQWING_DETERMINISTIC so that guess ordering is
  * thread-local and seeded per puzzle (see src/cpp/qqwing.cpp).
@@ -127,6 +128,25 @@ static inline bool solveOne(const Grid& p, unsigned long long seed, Grid* solOut
 	return ok;
 }
 
+// Branch-level (C): one puzzle at a time, all threads cooperate on its search tree.
+static inline bool solveOneBranch(const Grid& p, unsigned long long seed, Grid* solOut, int depth, int minEmpty, long* tasks) {
+	int cells[N];
+	for (int i = 0; i < N; i++) cells[i] = p[i];
+	seedRandom(seed); // calling thread only; workers never touch the RNG
+	SudokuBoard board;
+	board.setPuzzle(cells);
+	ParallelStats st;
+	st.tasks = 0;
+	bool ok = board.solveParallel(depth, minEmpty, &st);
+	if (tasks) *tasks += st.tasks;
+	if (ok && solOut) {
+		const int* s = board.getSolution();
+		solOut->resize(N);
+		for (int i = 0; i < N; i++) (*solOut)[i] = (unsigned char)s[i];
+	}
+	return ok;
+}
+
 // ---------------------------------------------------------------- stats
 static double pct(vector<double> v, double q) {
 	if (v.empty()) return 0;
@@ -180,7 +200,7 @@ static int cmdGen(int argc, char** argv) {
 // ---------------------------------------------------------------- run
 struct Opts {
 	string file, mode = "puzzle", schedule = "dynamic", perPuzzle;
-	int threads = 1, reps = 20, trials = 5, chunk = 1, latencyReps = 20;
+	int threads = 1, reps = 20, trials = 5, chunk = 1, latencyReps = 20, cutoffDepth = 2, minEmpty = 0;
 	unsigned long long seed = 1; // must match the base seed used by `gen` (1) for identical work
 	bool header = true, latency = false;
 };
@@ -222,6 +242,19 @@ static void runTrialPar(const vector<Grid>& P, int reps, unsigned long long seed
 	*wall = now() - t0;
 }
 
+static void runTrialBranch(const vector<Grid>& P, int reps, unsigned long long seed, const Opts& o, double* wall, long* tasks, vector<Grid>* sols, vector<char>* ok) {
+	size_t n = P.size(), total = n * reps;
+	long t = 0;
+	double t0 = now();
+	for (size_t it = 0; it < total; it++) {
+		size_t i = it % n;
+		bool good = solveOneBranch(P[i], puzzleSeed(seed, i), (it < n) ? &(*sols)[i] : 0, o.cutoffDepth, o.minEmpty, &t);
+		if (it < n) (*ok)[i] = good;
+	}
+	*wall = now() - t0;
+	*tasks = t;
+}
+
 static int cmdRun(int argc, char** argv) {
 	Opts o;
 	for (int i = 2; i < argc; i++) {
@@ -235,14 +268,16 @@ static int cmdRun(int argc, char** argv) {
 		else if (a == "--seed" && more) o.seed = strtoull(argv[++i], 0, 10);
 		else if (a == "--schedule" && more) o.schedule = argv[++i];
 		else if (a == "--chunk" && more) o.chunk = atoi(argv[++i]);
+		else if (a == "--cutoff-depth" && more) o.cutoffDepth = atoi(argv[++i]);
+		else if (a == "--min-empty" && more) o.minEmpty = atoi(argv[++i]);
 		else if (a == "--no-header") o.header = false;
 		else if (a == "--latency") o.latency = true;
 		else if (a == "--per-puzzle" && more) o.perPuzzle = argv[++i];
 		else { fprintf(stderr, "run: unknown option %s\n", a.c_str()); return 2; }
 	}
-	if (o.file.empty() || (o.mode != "seq" && o.mode != "puzzle")) {
-		fprintf(stderr, "usage: bench_batch run --file F [--mode seq|puzzle] [--threads N] [--reps R] [--trials T]\n"
-		                "       [--schedule static|dynamic|guided] [--chunk C] [--seed S] [--latency] [--per-puzzle out.csv] [--no-header]\n");
+	if (o.file.empty() || (o.mode != "seq" && o.mode != "puzzle" && o.mode != "branch")) {
+		fprintf(stderr, "usage: bench_batch run --file F [--mode seq|puzzle|branch] [--threads N] [--reps R] [--trials T]\n"
+		                "       [--schedule static|dynamic|guided] [--chunk C]\n                [--cutoff-depth D] [--min-empty M] [--seed S] [--latency] [--per-puzzle out.csv] [--no-header]\n");
 		return 2;
 	}
 	vector<Grid> P = loadPuzzles(o.file);
@@ -257,7 +292,7 @@ static int cmdRun(int argc, char** argv) {
 		omp_set_num_threads(o.threads);
 	}
 #else
-	if (o.mode == "puzzle") fprintf(stderr, "warning: built without OpenMP; 'puzzle' mode runs serially\n");
+	if (o.mode != "seq") fprintf(stderr, "warning: built without OpenMP; '%s' mode runs serially\n", o.mode.c_str());
 #endif
 
 	// ---- Untimed sequential profile pass: reference solutions + guess/backtrack counts.
@@ -303,7 +338,7 @@ static int cmdRun(int argc, char** argv) {
 
 	// ---- Timed trials. A sequential baseline is always measured first so that
 	//      speedup/efficiency are paired with it in the same process and run.
-	if (o.header) printf("file,mode,threads,schedule,chunk,puzzles,reps,trial,wall_s,puzzles_per_s,speedup,efficiency,valid\n");
+	if (o.header) printf("file,mode,threads,schedule,chunk,cutoff_depth,min_empty,puzzles,reps,trial,wall_s,puzzles_per_s,speedup,efficiency,tasks,valid\n");
 	double puzzlesPerTrial = (double)n * o.reps;
 	vector<double> seqWalls;
 	int failures = 0;
@@ -324,7 +359,7 @@ static int cmdRun(int argc, char** argv) {
 		failures += f;
 		if (t == 0) continue;
 		seqWalls.push_back(w);
-		printf("%s,seq,1,-,-,%zu,%d,%d,%.6f,%.1f,1.000,1.000,%d\n", o.file.c_str(), n, o.reps, t, w, puzzlesPerTrial / w, f == 0);
+		printf("%s,seq,1,-,-,-,-,%zu,%d,%d,%.6f,%.1f,1.000,1.000,0,%d\n", o.file.c_str(), n, o.reps, t, w, puzzlesPerTrial / w, f == 0);
 	}
 	double seqMed = pct(seqWalls, 0.5);
 
@@ -340,12 +375,31 @@ static int cmdRun(int argc, char** argv) {
 			if (t == 0) continue;
 			parWalls.push_back(w);
 			double sp = seqMed / w;
-			printf("%s,puzzle,%d,%s,%d,%zu,%d,%d,%.6f,%.1f,%.3f,%.3f,%d\n", o.file.c_str(), o.threads, o.schedule.c_str(), o.chunk, n, o.reps, t, w,
+			printf("%s,puzzle,%d,%s,%d,-,-,%zu,%d,%d,%.6f,%.1f,%.3f,%.3f,0,%d\n", o.file.c_str(), o.threads, o.schedule.c_str(), o.chunk, n, o.reps, t, w,
 			       puzzlesPerTrial / w, sp, sp / o.threads, f == 0);
 		}
 		double pm = pct(parWalls, 0.5);
 		fprintf(stderr, "seq median=%.4fs (%.0f puzzles/s)  puzzle-parallel p=%d median=%.4fs (%.0f puzzles/s)  speedup=%.2f efficiency=%.2f\n",
 		        seqMed, puzzlesPerTrial / seqMed, o.threads, pm, puzzlesPerTrial / pm, seqMed / pm, seqMed / pm / o.threads);
+	} else if (o.mode == "branch") {
+		vector<double> walls;
+		for (int t = 0; t < o.trials + 1; t++) {
+			vector<Grid> sols(n);
+			vector<char> ok(n, 0);
+			double w;
+			long tasks;
+			runTrialBranch(P, o.reps, o.seed, o, &w, &tasks, &sols, &ok);
+			int f = checkTrial(sols, ok);
+			failures += f;
+			if (t == 0) continue;
+			walls.push_back(w);
+			double sp = seqMed / w;
+			printf("%s,branch,%d,-,-,%d,%d,%zu,%d,%d,%.6f,%.1f,%.3f,%.3f,%ld,%d\n", o.file.c_str(), o.threads, o.cutoffDepth, o.minEmpty, n, o.reps, t, w,
+			       puzzlesPerTrial / w, sp, sp / o.threads, tasks, f == 0);
+		}
+		double bm = pct(walls, 0.5);
+		fprintf(stderr, "seq median=%.4fs (%.0f puzzles/s)  branch-parallel p=%d depth=%d min-empty=%d median=%.4fs (%.0f puzzles/s)  speedup=%.2f efficiency=%.2f\n",
+		        seqMed, puzzlesPerTrial / seqMed, o.threads, o.cutoffDepth, o.minEmpty, bm, puzzlesPerTrial / bm, seqMed / bm, seqMed / bm / o.threads);
 	} else {
 		fprintf(stderr, "seq median=%.4fs (%.0f puzzles/s)\n", seqMed, puzzlesPerTrial / seqMed);
 	}

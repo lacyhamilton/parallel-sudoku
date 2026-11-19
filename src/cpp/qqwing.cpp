@@ -21,8 +21,13 @@
  */
 #include "config.h"
 
+#include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "qqwing.hpp"
 
@@ -60,6 +65,23 @@ namespace qqwing {
 		return rand();
 	}
 #endif
+
+	/**
+	 * State shared by all tasks of one solveParallel() call. The only
+	 * mutable shared data: an atomic done flag (also the cancellation
+	 * signal), a task counter, and the winning solution, which is written
+	 * exactly once by the thread that wins the compare-exchange on 'done'.
+	 */
+	struct ParallelShared {
+		std::atomic<bool> done;
+		std::atomic<long> tasks;
+		int maxDepth;
+		int minEmptyCells;
+		int solution[BOARD_SIZE];
+		ParallelShared(int depth, int minEmpty) : done(false), tasks(0), maxDepth(depth), minEmptyCells(minEmpty) {
+			for (int i=0; i<BOARD_SIZE; i++) solution[i] = 0;
+		}
+	};
 
 	string getVersion(){
 		return VERSION;
@@ -153,7 +175,8 @@ namespace qqwing {
 		solveHistory ( new vector<LogItem*>() ),
 		solveInstructions ( new vector<LogItem*>() ),
 		printStyle ( READABLE ),
-		lastSolveRound (0)
+		lastSolveRound (0),
+		parallelShared (NULL)
 	{
 		{for (int i=0; i<BOARD_SIZE; i++){
 			randomBoardArray[i] = i;
@@ -551,12 +574,21 @@ namespace qqwing {
 
 	bool SudokuBoard::solve(int round){
 		lastSolveRound = round;
+		// Only set during solveParallel(): stop early once another branch has won.
+		if (parallelShared != NULL && parallelShared->done.load(std::memory_order_relaxed)) return false;
 
 		while (singleSolveMove(round)){
 			if (isSolved()) return true;
 			if (isImpossible()) return false;
 		}
 
+		return solveByGuessing(round);
+	}
+
+	/**
+	 * The guessing half of solve(round): called once deductions are exhausted.
+	 */
+	bool SudokuBoard::solveByGuessing(int round){
 		int nextGuessRound = round+1;
 		int nextRound = round+2;
 		for (int guessNumber=0; guess(nextGuessRound, guessNumber); guessNumber++){
@@ -568,6 +600,107 @@ namespace qqwing {
 			}
 		}
 		return false;
+	}
+
+	/** Copy the complete search state (not history) from another board. */
+	void SudokuBoard::copyStateFrom(const SudokuBoard& o){
+		memcpy(puzzle, o.puzzle, BOARD_SIZE*sizeof(int));
+		memcpy(solution, o.solution, BOARD_SIZE*sizeof(int));
+		memcpy(solutionRound, o.solutionRound, BOARD_SIZE*sizeof(int));
+		memcpy(possibilities, o.possibilities, POSSIBILITY_SIZE*sizeof(int));
+		memcpy(randomBoardArray, o.randomBoardArray, BOARD_SIZE*sizeof(int));
+		memcpy(randomPossibilityArray, o.randomPossibilityArray, ROW_COL_SEC_SIZE*sizeof(int));
+		lastSolveRound = o.lastSolveRound;
+		recordHistory = false;
+		logHistory = false;
+	}
+
+	int SudokuBoard::countEmptyCells(){
+		int count = 0;
+		for (int i=0; i<BOARD_SIZE; i++) if (solution[i] == 0) count++;
+		return count;
+	}
+
+	void SudokuBoard::publishSolution(){
+		ParallelShared* sh = parallelShared;
+		bool expected = false;
+		if (sh->done.compare_exchange_strong(expected, true)){
+			for (int i=0; i<BOARD_SIZE; i++) sh->solution[i] = solution[i];
+		}
+	}
+
+	/**
+	 * One node of the parallel search. 'this' is a board private to the
+	 * calling task. Mirrors solve(round) but, above the cutoff, hands each
+	 * guess to its own task running on a private copy of this board.
+	 */
+	bool SudokuBoard::solveBranch(int round, int depth){
+		ParallelShared* sh = parallelShared;
+		if (sh->done.load(std::memory_order_relaxed)) return false;
+
+		while (singleSolveMove(round)){
+			if (isSolved()){ publishSolution(); return true; }
+			if (isImpossible()) return false;
+		}
+
+		if (depth >= sh->maxDepth || countEmptyCells() < sh->minEmptyCells){
+			// Below the cutoff: ordinary sequential search of this subtree.
+			lastSolveRound = round;
+			bool ok = solveByGuessing(round);
+			if (ok) publishSolution();
+			return ok;
+		}
+
+		int nextGuessRound = round+1;
+		int nextRound = round+2;
+		int candidates = countPossibilities(findPositionWithFewestPossibilities());
+		for (int k=0; k<candidates; k++){
+			sh->tasks.fetch_add(1, std::memory_order_relaxed);
+			// The parent is blocked in taskwait below and never modifies its
+			// state meanwhile, so tasks may read it concurrently to copy it.
+			#pragma omp task firstprivate(k, nextGuessRound, nextRound, depth)
+			{
+				if (!sh->done.load(std::memory_order_relaxed)){
+					SudokuBoard child;
+					child.copyStateFrom(*this);
+					child.parallelShared = sh;
+					if (child.guess(nextGuessRound, k) && !child.isImpossible()){
+						child.solveBranch(nextRound, depth+1);
+					}
+					child.parallelShared = NULL;
+				}
+			}
+		}
+		#pragma omp taskwait
+		return sh->done.load(std::memory_order_relaxed);
+	}
+
+	bool SudokuBoard::solveParallel(int maxDepth, int minEmptyCells, ParallelStats* stats){
+		bool recHistory = recordHistory;
+		bool lHistory = logHistory;
+		recordHistory = false;
+		logHistory = false;
+
+		reset();
+		shuffleRandomArrays();
+
+		ParallelShared sh(maxDepth, minEmptyCells);
+		parallelShared = &sh;
+		#pragma omp parallel
+		{
+			#pragma omp single
+			solveBranch(2, 0);
+		}
+		parallelShared = NULL;
+
+		bool found = sh.done.load();
+		if (found){
+			for (int i=0; i<BOARD_SIZE; i++) solution[i] = sh.solution[i];
+		}
+		if (stats != NULL) stats->tasks = sh.tasks.load();
+		recordHistory = recHistory;
+		logHistory = lHistory;
+		return found;
 	}
 
 	bool SudokuBoard::hasNoSolution(){
