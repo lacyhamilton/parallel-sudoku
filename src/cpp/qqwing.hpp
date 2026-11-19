@@ -42,6 +42,11 @@
 		 */
 		string getVersion();
 
+#ifdef QQWING_DETERMINISTIC
+		/** Seed the calling thread's RNG (benchmark build only). */
+		void seedRandom(unsigned long long seed);
+#endif
+
 		/**
 		 * The board containing all the memory structures and
 		 * methods for solving or generating sudoku puzzles.

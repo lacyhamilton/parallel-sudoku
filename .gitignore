@@ -1,3 +1,7 @@
 target
 ~*
 *~
+harness/bench_batch
+harness/bench_batch_serial
+harness/bench_batch_tsan
+harness/results/

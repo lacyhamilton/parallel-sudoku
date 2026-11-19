@@ -28,6 +28,39 @@
 
 namespace qqwing {
 
+#ifdef QQWING_DETERMINISTIC
+	/**
+	 * Parallel-benchmark build: replace the process-wide rand() with a
+	 * thread-local xorshift64* generator so that (a) threads do not contend
+	 * on rand()'s internal lock, and (b) the guess ordering for a puzzle
+	 * depends only on the seed passed to seedRandom(), not on thread
+	 * scheduling or platform libc.
+	 */
+	static thread_local unsigned long long qqwingRngState = 0x9E3779B97F4A7C15ULL;
+
+	void seedRandom(unsigned long long seed){
+		// splitmix64 step so that small/adjacent seeds give unrelated states
+		unsigned long long z = seed + 0x9E3779B97F4A7C15ULL;
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+		z = z ^ (z >> 31);
+		qqwingRngState = z ? z : 0x9E3779B97F4A7C15ULL;
+	}
+
+	static inline int qqwingRand(){
+		unsigned long long x = qqwingRngState;
+		x ^= x >> 12;
+		x ^= x << 25;
+		x ^= x >> 27;
+		qqwingRngState = x;
+		return (int)(((x * 0x2545F4914F6CDD1DULL) >> 33) & 0x7FFFFFFF);
+	}
+#else
+	static inline int qqwingRand(){
+		return rand();
+	}
+#endif
+
 	string getVersion(){
 		return VERSION;
 	}
@@ -1547,7 +1580,7 @@ namespace qqwing {
 	void shuffleArray(int* array, int size){
 		{for (int i=0; i<size; i++){
 			int tailSize = size-i;
-			int randTailPos = rand()%tailSize+i;
+			int randTailPos = qqwingRand()%tailSize+i;
 			int temp = array[i];
 			array[i] = array[randTailPos];
 			array[randTailPos] = temp;
@@ -1555,7 +1588,7 @@ namespace qqwing {
 	}
 
 	SudokuBoard::Symmetry getRandomSymmetry(){
-		switch (rand()%4){
+		switch (qqwingRand()%4){
 			case 0: return SudokuBoard::ROTATE90;
 			case 1: return SudokuBoard::ROTATE180;
 			case 2: return SudokuBoard::MIRROR;
